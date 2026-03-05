@@ -21,6 +21,8 @@ DOWNSAMPLE_RATE = 16000
 MAX_QUEUE_SIZE = 50
 # seconds between audio and robot movement
 MOVEMENT_LATENCY_S = 0.08
+# Poll interval when queue is empty
+IDLE_POLL_S = 0.02
 logger = logging.getLogger(__name__)
 
 
@@ -69,18 +71,39 @@ class HeadWobbler:
         with self._state_lock:
             generation = self._generation
 
-        # Try to add to queue, but don't block if full (drop oldest/skip)
+        # Try to add to queue without blocking.
+        # If full, flush stale backlog and keep only the newest audio chunk.
         try:
             self.audio_queue.put_nowait(
                 (generation, DOWNSAMPLE_RATE, buf)
             )
         except queue.Full:
-            # Queue is full - simulator is overwhelmed
-            # Drop this chunk to prevent freezing
-            self._dropped_chunks += 1
+            dropped_stale = 0
+            while True:
+                try:
+                    self.audio_queue.get_nowait()
+                except queue.Empty:
+                    break
+                else:
+                    self.audio_queue.task_done()
+                    dropped_stale += 1
+
+            if dropped_stale == 0:
+                dropped_stale = 1
+            self._dropped_chunks += dropped_stale
+
+            try:
+                self.audio_queue.put_nowait(
+                    (generation, DOWNSAMPLE_RATE, buf)
+                )
+            except queue.Full:
+                self._dropped_chunks += 1
+                return
+
             if self._dropped_chunks % 10 == 1:  # Log every 10th drop
                 logger.warning(
-                    "Audio queue full, dropped %d chunks total",
+                    "Audio queue overflow, flushed stale=%d chunks (total dropped=%d) to keep motion near live speech",
+                    dropped_stale,
                     self._dropped_chunks
                 )
 
@@ -109,7 +132,7 @@ class HeadWobbler:
                 chunk_generation, sr, chunk = queue_ref.get_nowait()
             except queue.Empty:
                 # avoid while to never exit
-                time.sleep(MOVEMENT_LATENCY_S)
+                time.sleep(IDLE_POLL_S)
                 continue
 
             try:
@@ -215,3 +238,7 @@ class HeadWobbler:
 
         if drained_any:
             logger.debug("Head wobbler queue drained during reset")
+
+    def queue_size(self) -> int:
+        """Return current queued audio chunk count."""
+        return self.audio_queue.qsize()

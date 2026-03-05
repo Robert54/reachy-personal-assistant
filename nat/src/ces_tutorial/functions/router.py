@@ -12,9 +12,40 @@ from nat.data_models.component_ref import LLMRef
 from typing import List, Dict, Any
 import json
 from functools import lru_cache
+import re
 
 
 logger = logging.getLogger(__name__)
+_ACKNOWLEDGMENT_PATTERNS = [
+    re.compile(r"^mm+[-\s]?hmm+$"),
+    re.compile(r"^mhm+$"),
+    re.compile(r"^uh[-\s]?huh$"),
+    re.compile(r"^hmm+$"),
+]
+
+_CHITCHAT_SHORT_UTTERANCES = {
+    "ok",
+    "okay",
+    "k",
+    "kk",
+    "yeah",
+    "yep",
+    "nope",
+    "sure",
+    "fine",
+    "go on",
+    "continue",
+    "tell me",
+    "i dont know",
+    "i don't know",
+    "idk",
+    "not sure",
+    "what do you mean",
+    "can you explain",
+    "hello",
+    "hi",
+    "hey",
+}
 
 
 def _build_routes_json_cache(route_config: List[Dict[str, str]]) -> str:
@@ -119,6 +150,57 @@ def format_prompt(conversation: List[Dict[str, Any]], route_config: List[Dict[st
         + FORMAT_PROMPT
     )
 
+
+def _extract_text_from_content(content: Any) -> str:
+    """Extract plain text from string or multimodal message content."""
+    if isinstance(content, str):
+        return content
+
+    if not isinstance(content, str) and hasattr(content, "__iter__"):
+        content_list = list(content) if not isinstance(content, list) else content
+        text_parts: List[str] = []
+        for item in content_list:
+            if isinstance(item, dict) and item.get("type") == "text":
+                text_parts.append(str(item.get("text", "")))
+        return " ".join(part for part in text_parts if part).strip()
+
+    return str(content or "").strip()
+
+
+def _normalize_text(text: str) -> str:
+    """Normalize user text for lightweight rule-based routing."""
+    text = text.strip().lower()
+    text = re.sub(r"[^\w\s']", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def _heuristic_route_from_latest_user_message(last_message: Dict[str, Any]) -> str | None:
+    """Fast-path route for short conversational utterances."""
+    if last_message.get("role") != "user":
+        return None
+
+    raw_text = _extract_text_from_content(last_message.get("content"))
+    if not raw_text:
+        return None
+
+    normalized = _normalize_text(raw_text)
+    if not normalized:
+        return None
+
+    if normalized in _CHITCHAT_SHORT_UTTERANCES:
+        return "chit_chat"
+
+    for pattern in _ACKNOWLEDGMENT_PATTERNS:
+        if pattern.match(normalized):
+            return "chit_chat"
+
+    word_count = len(normalized.split())
+    if word_count <= 3 and len(normalized) <= 20:
+        return "chit_chat"
+
+    return None
+
 # Cached JSON response parsing
 @lru_cache(maxsize=128)
 def _parse_route_response(response: str) -> str:
@@ -221,8 +303,17 @@ async def router_fn(config: RouterConfig, builder: Builder):
             messages_dict = []
             logger.warning("No messages received in chat request")
 
-        # Run model inference (blocking call in event loop)
-        user_intent = get_route_from_conversation(messages_dict)
+        # Fast-path for short conversational acknowledgements.
+        user_intent = (
+            _heuristic_route_from_latest_user_message(last_msg_dict)
+            if messages
+            else None
+        )
+        if user_intent is not None:
+            logger.info(f"User intent (heuristic): {user_intent}")
+        else:
+            # Run model inference (blocking call in event loop)
+            user_intent = get_route_from_conversation(messages_dict)
     
         
         logger.info(f"User intent: {user_intent}")

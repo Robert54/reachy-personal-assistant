@@ -1,4 +1,5 @@
 import logging
+import re
 
 from pydantic import Field
 
@@ -122,6 +123,128 @@ async def router_agent_fn(config: RouterAgentConfig, builder: Builder):
                 total_tokens=0
             )
         )
+
+    def _extract_chat_response_content(response) -> str:
+        """Best-effort extraction of assistant text from a ChatResponse-like object."""
+        try:
+            return str(response.choices[0].message.content or "").strip()
+        except Exception:
+            return str(response).strip()
+
+    def _strip_think_blocks(content: str) -> str:
+        """Remove explicit think/reasoning XML-like blocks."""
+        return re.sub(r"<think>.*?</think>", "", content, flags=re.IGNORECASE | re.DOTALL).strip()
+
+    def _strip_react_labels(content: str) -> str:
+        """Remove ReAct control labels from user-visible output."""
+        lines = content.splitlines()
+        cleaned_lines = []
+        for line in lines:
+            lower = line.strip().lower()
+            if lower.startswith("thought:"):
+                continue
+            if lower.startswith("action input:"):
+                continue
+            if lower.startswith("action:"):
+                continue
+            if lower.startswith("observation:"):
+                continue
+            if lower.startswith("final answer:"):
+                cleaned_lines.append(line.split(":", 1)[1].strip())
+                continue
+            cleaned_lines.append(line)
+        return "\n".join(l for l in cleaned_lines if l.strip()).strip()
+
+    def _first_two_sentences(text: str) -> str:
+        """Keep only the first two sentences for concise speech output."""
+        chunks = [c.strip() for c in re.split(r"(?<=[.!?])\s+", text) if c.strip()]
+        if not chunks:
+            return text.strip()
+        return " ".join(chunks[:2]).strip()
+
+    def _looks_like_internal_reasoning(content: str) -> bool:
+        """Heuristic detector for leaked reasoning text."""
+        lowered = content.lower()
+        if lowered.startswith("okay, so the user wants"):
+            return True
+        markers = [
+            "the user wants",
+            "let me check",
+            "the user might be",
+            "i should",
+            "i need to",
+            "maybe they want",
+            "i should avoid",
+        ]
+        hits = sum(1 for marker in markers if marker in lowered)
+        return hits >= 2
+
+    def _extract_visual_answer_fragment(content: str) -> str | None:
+        """Extract likely final descriptive sentence from verbose vision output."""
+        patterns = [
+            r"(The image shows[^.?!]*[.?!])",
+            r"(I see[^.?!]*[.?!])",
+            r"(In the image[^.?!]*[.?!])",
+            r"(It looks like[^.?!]*[.?!])",
+        ]
+        for pattern in patterns:
+            match = re.search(pattern, content, flags=re.IGNORECASE)
+            if match:
+                return match.group(1).strip()
+        return None
+
+    def _sanitize_assistant_content(content: str, route_name: str) -> str:
+        """Normalize model output into concise user-facing assistant text."""
+        cleaned = _strip_think_blocks(content or "")
+        cleaned = _strip_react_labels(cleaned)
+        cleaned = re.sub(r"\n{2,}", "\n", cleaned).strip()
+
+        if route_name == "image_understanding" and _looks_like_internal_reasoning(cleaned):
+            extracted = _extract_visual_answer_fragment(cleaned)
+            if extracted:
+                cleaned = extracted
+            else:
+                cleaned = _first_two_sentences(cleaned)
+        else:
+            cleaned = _first_two_sentences(cleaned)
+
+        if not cleaned:
+            if route_name == "image_understanding":
+                return "I took another look. Tell me which detail you want me to verify."
+            return "Could you rephrase that so I can help better?"
+
+        return cleaned
+
+    def _is_invalid_react_response(content: str) -> bool:
+        """Detect common ReAct parser/format failures that should not be exposed to end users."""
+        if not content:
+            return True
+        lowered = content.lower()
+        bad_markers = [
+            "invalid format:",
+            "missing 'action:' after 'thought:'",
+            'missing "action:" after "thought:"',
+            "could not parse llm output",
+            "failed to parse agent output",
+        ]
+        return any(marker in lowered for marker in bad_markers)
+
+    def _fallback_to_chitchat_response(chat_request: ChatRequest, reason: str) -> ChatResponse:
+        """Fallback to chitchat LLM when agent output is malformed or parsing fails."""
+        logger.warning(f"RouterAgent: Falling back to chitchat because {reason}")
+        langchain_messages = _convert_to_langchain_messages(
+            chat_request.messages, redact_images=True
+        )
+        response = chitchat_llm.invoke(langchain_messages)
+        content = response.content if hasattr(response, "content") else str(response)
+        content = _sanitize_assistant_content(str(content), "chitchat")
+        return _create_chat_response(content, "chitchat_fallback")
+
+    def _fallback_image_error_response(error: Exception) -> ChatResponse:
+        """Return user-friendly message for image URL/model failures."""
+        logger.warning(f"RouterAgent: Image fallback due to error: {error}")
+        content = "I couldn't access that image just now. Please try another image URL or upload it again."
+        return _create_chat_response(content, "image_understanding_fallback")
     
     def _log_message_details(messages, prefix="RouterAgent"):
         """Log detailed information about messages."""
@@ -182,6 +305,7 @@ async def router_agent_fn(config: RouterAgentConfig, builder: Builder):
                     
                     # Extract content and create response
                     content = response.content if hasattr(response, 'content') else str(response)
+                    content = _sanitize_assistant_content(str(content), "chitchat")
                     return _create_chat_response(content, "chitchat")
                     
                 except Exception as e:
@@ -211,11 +335,12 @@ async def router_agent_fn(config: RouterAgentConfig, builder: Builder):
                     
                     # Extract content and create response
                     content = response.content if hasattr(response, 'content') else str(response)
+                    content = _sanitize_assistant_content(str(content), "image_understanding")
                     return _create_chat_response(content, "image_understanding")
                     
                 except Exception as e:
                     logger.error(f"RouterAgent: Error in image understanding path: {e}", exc_info=True)
-                    raise
+                    return _fallback_image_error_response(e)
                     
             else:  # route == "other" or any other value
                 logger.warn(f"RouterAgent: Routing to agent function for '{route}' intent")
@@ -238,11 +363,21 @@ async def router_agent_fn(config: RouterAgentConfig, builder: Builder):
                     # Call the agent function with the dict
                     agent_response = await agent_function.ainvoke(agent_input)
                     logger.warn(f"RouterAgent: Agent response received: {type(agent_response)}")
-                    return agent_response
+                    agent_content = _extract_chat_response_content(agent_response)
+                    if _is_invalid_react_response(agent_content):
+                        return _fallback_to_chitchat_response(
+                            chat_request,
+                            reason="agent returned parser/format error text",
+                        )
+                    agent_content = _sanitize_assistant_content(agent_content, "other")
+                    return _create_chat_response(agent_content, "agent")
                     
                 except Exception as e:
                     logger.error(f"RouterAgent: Error in agent path: {e}", exc_info=True)
-                    raise
+                    return _fallback_to_chitchat_response(
+                        chat_request,
+                        reason=f"agent path exception: {e}",
+                    )
                     
         except Exception as e:
             logger.error(f"RouterAgent: Top-level error in _response_fn: {e}", exc_info=True)

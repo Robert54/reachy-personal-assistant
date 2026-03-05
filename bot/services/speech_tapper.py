@@ -14,11 +14,11 @@ FRAME_MS = 20
 HOP_MS = 10
 
 SWAY_MASTER = 1.5
-SENS_DB_OFFSET = +4.0
-VAD_DB_ON = -35.0
-VAD_DB_OFF = -45.0
+SENS_DB_OFFSET = +10.0
+VAD_DB_ON = -42.0
+VAD_DB_OFF = -52.0
 VAD_ATTACK_MS = 40
-VAD_RELEASE_MS = 250
+VAD_RELEASE_MS = 450
 ENV_FOLLOW_GAIN = 0.65
 
 SWAY_F_PITCH = 2.2
@@ -34,11 +34,12 @@ SWAY_A_Y_MM = 3.75
 SWAY_F_Z = 0.25
 SWAY_A_Z_MM = 2.25
 
-SWAY_DB_LOW = -46.0
+SWAY_DB_LOW = -52.0
 SWAY_DB_HIGH = -18.0
 LOUDNESS_GAMMA = 0.9
-SWAY_ATTACK_MS = 50
-SWAY_RELEASE_MS = 250
+SWAY_ATTACK_MS = 40
+SWAY_RELEASE_MS = 450
+MIN_ACTIVE_SWAY_GAIN = 0.12
 
 # Derived
 FRAME = int(SR * FRAME_MS / 1000)
@@ -226,30 +227,30 @@ class SwayRollRT:
 
             loud = _loudness_gain(db) * SWAY_MASTER
             env = self.sway_env
+            gain = loud * env
+            if db > -70.0 and gain < MIN_ACTIVE_SWAY_GAIN:
+                gain = MIN_ACTIVE_SWAY_GAIN
             self.t += HOP_MS / 1000.0
 
             # oscillators
             pitch = (
                 math.radians(SWAY_A_PITCH_DEG)
-                * loud
-                * env
+                * gain
                 * math.sin(2 * math.pi * SWAY_F_PITCH * self.t + self.phase_pitch)
             )
             yaw = (
                 math.radians(SWAY_A_YAW_DEG)
-                * loud
-                * env
+                * gain
                 * math.sin(2 * math.pi * SWAY_F_YAW * self.t + self.phase_yaw)
             )
             roll = (
                 math.radians(SWAY_A_ROLL_DEG)
-                * loud
-                * env
+                * gain
                 * math.sin(2 * math.pi * SWAY_F_ROLL * self.t + self.phase_roll)
             )
-            x_mm = SWAY_A_X_MM * loud * env * math.sin(2 * math.pi * SWAY_F_X * self.t + self.phase_x)
-            y_mm = SWAY_A_Y_MM * loud * env * math.sin(2 * math.pi * SWAY_F_Y * self.t + self.phase_y)
-            z_mm = SWAY_A_Z_MM * loud * env * math.sin(2 * math.pi * SWAY_F_Z * self.t + self.phase_z)
+            x_mm = SWAY_A_X_MM * gain * math.sin(2 * math.pi * SWAY_F_X * self.t + self.phase_x)
+            y_mm = SWAY_A_Y_MM * gain * math.sin(2 * math.pi * SWAY_F_Y * self.t + self.phase_y)
+            z_mm = SWAY_A_Z_MM * gain * math.sin(2 * math.pi * SWAY_F_Z * self.t + self.phase_z)
 
             out.append(
                 {

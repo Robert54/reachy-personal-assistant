@@ -84,8 +84,19 @@ class ReachyService:
     def feed_audio(self, audio_chunk_base64):
         """Feeds audio from TTS to the wobble engine."""
         if self.wobbler:
-            logger.info("Feeding audio to Reachy")
+            logger.debug("Feeding audio to Reachy")
             self.wobbler.feed(audio_chunk_base64)
+
+    def reset_wobbler(self):
+        """Reset wobble state to keep head motion aligned to current utterance."""
+        if self.wobbler:
+            self.wobbler.reset()
+
+    def get_wobbler_queue_size(self) -> int:
+        """Return queued audio chunk count for backpressure decisions."""
+        if self.wobbler:
+            return self.wobbler.queue_size()
+        return 0
     
     def set_listening_pose(self):
         """Sets robot back to listening/idle pose."""
